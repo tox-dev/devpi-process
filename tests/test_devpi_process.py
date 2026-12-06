@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import gc
 import socket
 import sysconfig
-from contextlib import ExitStack
+import warnings
+from contextlib import ExitStack, suppress
 from http import HTTPStatus
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -144,3 +146,17 @@ def test_create_server_reports_missing_executable(tmp_path: Path, monkeypatch: p
 def test_create_server_reports_startup_failure(tmp_path: Path) -> None:
     with ExitStack() as stack, pytest.raises(RuntimeError, match="exited before it was ready"):
         stack.enter_context(IndexServer(tmp_path, start_args=["--definitely-invalid"]))
+
+
+@pytest.mark.parametrize(
+    "start_args",
+    [pytest.param([], id="normal-exit"), pytest.param(["--definitely-invalid"], id="failed-start")],
+)
+def test_server_leaves_no_unclosed_pipe(tmp_path: Path, start_args: list[str]) -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        with suppress(RuntimeError), IndexServer(tmp_path, start_args=start_args):
+            pass
+        gc.collect()
+
+    assert [str(warning.message) for warning in caught if warning.category is ResourceWarning] == []
