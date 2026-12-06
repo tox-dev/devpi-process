@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import gc
 import socket
 import sysconfig
-from contextlib import ExitStack
+import warnings
+from contextlib import ExitStack, suppress
 from http import HTTPStatus
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -146,21 +148,15 @@ def test_create_server_reports_startup_failure(tmp_path: Path) -> None:
         stack.enter_context(IndexServer(tmp_path, start_args=["--definitely-invalid"]))
 
 
-def test_server_exit_closes_stdout_pipe(tmp_path: Path) -> None:
-    with IndexServer(tmp_path) as server:
-        process = server._process  # ruff:ignore[private-member-access]  # the pipe is internal state
+@pytest.mark.parametrize(
+    "start_args",
+    [pytest.param([], id="normal-exit"), pytest.param(["--definitely-invalid"], id="failed-start")],
+)
+def test_server_leaves_no_unclosed_pipe(tmp_path: Path, start_args: list[str]) -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        with suppress(RuntimeError), IndexServer(tmp_path, start_args=start_args):
+            pass
+        gc.collect()
 
-    assert process is not None
-    assert process.stdout is not None
-    assert process.stdout.closed
-
-
-def test_server_startup_failure_closes_stdout_pipe(tmp_path: Path) -> None:
-    server = IndexServer(tmp_path, start_args=["--definitely-invalid"])
-    with ExitStack() as stack, pytest.raises(RuntimeError, match="exited before it was ready"):
-        stack.enter_context(server)
-
-    process = server._process  # ruff:ignore[private-member-access]  # the pipe is internal state
-    assert process is not None
-    assert process.stdout is not None
-    assert process.stdout.closed
+    assert [str(warning.message) for warning in caught if warning.category is ResourceWarning] == []
