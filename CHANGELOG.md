@@ -2,6 +2,26 @@
 
 <!-- towncrier release notes start -->
 
+<a name="release-1-3-5"></a>
+
+## 1.3.5 (2026-12-06)
+
+<a name="release-1-3-5-fixed"></a>
+
+### Fixed
+
+- Close the devpi server output pipe and wait for the server process when `IndexServer` stops, so leaving the context
+  manager no longer leaves an unclosed file behind for a `ResourceWarning`
+  ([#340](https://github.com/tox-dev/devpi-process/pull/340)) by [@vinilpolepalli](https://github.com/vinilpolepalli)
+  and [@gaborbernat](https://github.com/gaborbernat).
+
+<a name="release-1-3-5-performance"></a>
+
+### Performance
+
+- Defer server helper imports on Python 3.15 until a server needs them
+  ([#330](https://github.com/tox-dev/devpi-process/pull/330)) by [@gaborbernat](https://github.com/gaborbernat).
+
 <a name="release-1-3-4"></a>
 
 ## 1.3.4 (2026-11-18)
