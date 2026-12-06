@@ -206,6 +206,9 @@ class IndexServer:  # ruff:ignore[non-empty-init-module]  # Preserve the origina
             self._process.terminate()
         if self._stdout_drain is not None and self._stdout_drain.is_alive():
             self._stdout_drain.join()
+        if self._process is not None:
+            self._process.wait()
+            cast("IO[str]", self._process.stdout).close()
 
     def __repr__(self) -> str:
         """Return the repr of the index server."""

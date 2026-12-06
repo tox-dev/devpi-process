@@ -144,3 +144,23 @@ def test_create_server_reports_missing_executable(tmp_path: Path, monkeypatch: p
 def test_create_server_reports_startup_failure(tmp_path: Path) -> None:
     with ExitStack() as stack, pytest.raises(RuntimeError, match="exited before it was ready"):
         stack.enter_context(IndexServer(tmp_path, start_args=["--definitely-invalid"]))
+
+
+def test_server_exit_closes_stdout_pipe(tmp_path: Path) -> None:
+    with IndexServer(tmp_path) as server:
+        process = server._process  # ruff:ignore[private-member-access]  # the pipe is internal state
+
+    assert process is not None
+    assert process.stdout is not None
+    assert process.stdout.closed
+
+
+def test_server_startup_failure_closes_stdout_pipe(tmp_path: Path) -> None:
+    server = IndexServer(tmp_path, start_args=["--definitely-invalid"])
+    with ExitStack() as stack, pytest.raises(RuntimeError, match="exited before it was ready"):
+        stack.enter_context(server)
+
+    process = server._process  # ruff:ignore[private-member-access]  # the pipe is internal state
+    assert process is not None
+    assert process.stdout is not None
+    assert process.stdout.closed
