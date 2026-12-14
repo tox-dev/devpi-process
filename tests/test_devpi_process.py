@@ -102,12 +102,197 @@ def test_create_server_with_pypi(tmp_path: Path) -> None:
 
 def test_create_server_start_args(tmp_path: Path) -> None:
     with IndexServer(tmp_path, start_args=["--host", "127.0.0.1"]) as server:
+        assert (server.host, server.url) == ("127.0.0.1", f"http://127.0.0.1:{server.port}")
         response = get(f"{server.url}/+status", headers={"Accept": "application/json"})
         assert response.status_code == HTTPStatus.OK
         assert response.json()["result"]["host"] == "127.0.0.1"
 
 
-def test_server_probes_all_ipv4_interfaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("start_args", "expected_host", "expected_url_prefix"),
+    [
+        pytest.param(["--host", "localhost"], "localhost", "http://localhost:", id="host-name"),
+        pytest.param(["--host", "127.0.0.2"], "127.0.0.2", "http://127.0.0.2:", id="host-space"),
+        pytest.param(["--host=127.0.0.2"], "127.0.0.2", "http://127.0.0.2:", id="host-equals"),
+        pytest.param(["--host", "::1"], "::1", "http://[::1]:", id="host-ipv6"),
+        pytest.param(["--host=[::1]"], "::1", "http://[::1]:", id="host-ipv6-bracketed"),
+        pytest.param(["--host", "::1%0"], "::1", "http://[::1]:", id="host-ipv6-loopback-scoped"),
+        pytest.param(["--host", "2001:db8::1"], "2001:db8::1", "http://[2001:db8::1]:", id="host-ipv6-global"),
+        pytest.param(
+            ["--host", "0.0.0.0"],  # ruff:ignore[hardcoded-bind-all-interfaces]  # wildcard host under test
+            "127.0.0.1",
+            "http://127.0.0.1:",
+            id="host-wildcard-v4",
+        ),
+        pytest.param(["--host", "::"], "::1", "http://[::1]:", id="host-wildcard-v6"),
+        pytest.param(["--host", "::0"], "::1", "http://[::1]:", id="host-wildcard-v6-short-zero"),
+        pytest.param(["--host", "0:0:0:0:0:0:0:0"], "::1", "http://[::1]:", id="host-wildcard-v6-expanded"),
+        pytest.param(["--host", "*"], "localhost", "http://localhost:", id="host-wildcard-star"),
+        pytest.param(
+            ["--threads", "2", "--", "--port", "14513", "--host", "127.0.0.2"],
+            "localhost",
+            "http://localhost:",
+            id="double-dash-stops-parsing",
+        ),
+    ],
+)
+def test_start_args_host_and_terminator(
+    tmp_path: Path,
+    start_args: list[str],
+    expected_host: str,
+    expected_url_prefix: str,
+) -> None:
+    server = IndexServer(tmp_path, start_args=start_args)
+    assert (server.host, server.url) == (expected_host, f"{expected_url_prefix}{server.port}")
+    max_port = 65535
+    assert 1 <= server.port <= max_port
+
+
+@pytest.mark.parametrize(
+    "start_args",
+    [
+        pytest.param(["--host", "127.0.0.1", "--listen", "*:14510"], id="conflicting-host"),
+        pytest.param(["--port", "14511", "--listen", "*:14510"], id="conflicting-port"),
+        pytest.param(["--host", "[::1"], id="unmatched-bracket"),
+        pytest.param(["--host"], id="dangling-host"),
+        pytest.param(["--host", "--port", "14510"], id="host-followed-by-option"),
+        pytest.param(["--host", "--"], id="host-followed-by-terminator"),
+        pytest.param(["--host", "--port", "14510", "--host", "127.0.0.1"], id="missing-host-before-valid-host"),
+        pytest.param(["--host", ""], id="empty-host"),
+        pytest.param(["--host", "[]"], id="empty-bracket-host"),
+        pytest.param(["--host", "fe80::1%eth0"], id="scoped-ipv6-link-local-host"),
+        pytest.param(["--listen", "[fe80::1%eth0]:14510"], id="scoped-ipv6-link-local-listen"),
+        pytest.param(["--port"], id="dangling-port"),
+        pytest.param(["--port", "--threads", "2"], id="port-followed-by-option"),
+        pytest.param(["--port", "--"], id="port-followed-by-terminator"),
+        pytest.param(["--port", "bad"], id="invalid-port"),
+        pytest.param(["--port", "\uff11\uff12"], id="non-ascii-port"),
+        pytest.param(["--port", "0"], id="zero-port"),
+        pytest.param(["--port", "-1"], id="negative-port"),
+        pytest.param(["--port", "70000"], id="overflow-port"),
+        pytest.param(["--listen"], id="dangling-listen"),
+        pytest.param(["--listen", "--threads", "2"], id="listen-followed-by-option"),
+        pytest.param(["--listen", "--"], id="listen-followed-by-terminator"),
+        pytest.param(["--listen", ""], id="empty-listen"),
+        pytest.param(["--listen", "   "], id="whitespace-listen"),
+        pytest.param(["--listen", ":14510"], id="listen-empty-host"),
+        pytest.param(["--listen", ":14510 127.0.0.1:14511"], id="listen-empty-host-first"),
+        pytest.param(["--listen", "127.0.0.1:14511 :14510"], id="listen-empty-host-second"),
+        pytest.param(["--listen", "[]"], id="listen-empty-brackets"),
+        pytest.param(["--listen", "127.0.0.1:0"], id="listen-only-ephemeral-port-zero"),
+        pytest.param(["--listen", "127.0.0.1:bad"], id="listen-invalid-port"),
+        pytest.param(["--listen", "127.0.0.1:14_500"], id="listen-underscore-port"),
+        pytest.param(["--listen", "127.0.0.1:+14500"], id="listen-signed-port"),
+        pytest.param(["--listen", "127.0.0.1:\uff11\uff14\uff15\uff19\uff18"], id="listen-non-ascii-port"),
+    ],
+)
+def test_start_args_rejects_invalid_address(tmp_path: Path, start_args: list[str]) -> None:
+    with pytest.raises(ValueError, match="start_args"):
+        IndexServer(tmp_path, start_args=start_args)
+
+
+@pytest.mark.parametrize(
+    ("start_args", "expected_host", "expected_port", "expected_url"),
+    [
+        pytest.param(["--port", "14500"], "localhost", 14500, "http://localhost:14500", id="port-space"),
+        pytest.param(["--port=14501"], "localhost", 14501, "http://localhost:14501", id="port-equals"),
+        pytest.param(
+            ["--port", "14501", "--port", "14502"], "localhost", 14502, "http://localhost:14502", id="port-last-wins"
+        ),
+        pytest.param(
+            ["--host", "127.0.0.2", "--port", "14503"],
+            "127.0.0.2",
+            14503,
+            "http://127.0.0.2:14503",
+            id="host-and-port",
+        ),
+        pytest.param(["--listen", "127.0.0.1:14504"], "127.0.0.1", 14504, "http://127.0.0.1:14504", id="listen-v4"),
+        pytest.param(["--listen=127.0.0.2:14505"], "127.0.0.2", 14505, "http://127.0.0.2:14505", id="listen-equals"),
+        pytest.param(["--listen", "[::1]:14506"], "::1", 14506, "http://[::1]:14506", id="listen-ipv6"),
+        pytest.param(["--listen=[::1%0]:14506"], "::1", 14506, "http://[::1]:14506", id="listen-ipv6-loopback-scoped"),
+        pytest.param(["--listen", "*:14507"], "localhost", 14507, "http://localhost:14507", id="listen-wildcard-star"),
+        pytest.param(
+            ["--listen", "0.0.0.0:14508"], "127.0.0.1", 14508, "http://127.0.0.1:14508", id="listen-wildcard-v4"
+        ),
+        pytest.param(["--listen", "[::]:14509"], "::1", 14509, "http://[::1]:14509", id="listen-wildcard-v6"),
+        pytest.param(["--listen=[::0]:14509"], "::1", 14509, "http://[::1]:14509", id="listen-wildcard-v6-zero"),
+        pytest.param(
+            ["--host", "0:0:0:0:0:0:0:0", "--port", "14509"],
+            "::1",
+            14509,
+            "http://[::1]:14509",
+            id="host-wildcard-v6-expanded-with-port",
+        ),
+        pytest.param(["--listen", "127.0.0.1"], "127.0.0.1", 8080, "http://127.0.0.1:8080", id="listen-no-port-v4"),
+        pytest.param(["--listen", "[::1]"], "::1", 8080, "http://[::1]:8080", id="listen-no-port-v6"),
+        pytest.param(
+            ["--listen", "127.0.0.1:14511 [::1]:14512"],
+            "127.0.0.1",
+            14511,
+            "http://127.0.0.1:14511",
+            id="listen-space-separated",
+        ),
+        pytest.param(
+            ["--listen", "127.0.0.1:0 127.0.0.1:14511"],
+            "127.0.0.1",
+            14511,
+            "http://127.0.0.1:14511",
+            id="listen-skips-ephemeral-port-zero",
+        ),
+    ],
+)
+def test_start_args_explicit_port_and_listen(
+    tmp_path: Path,
+    start_args: list[str],
+    expected_host: str,
+    expected_port: int,
+    expected_url: str,
+) -> None:
+    server = IndexServer(tmp_path, start_args=start_args)
+    assert (server.host, server.port, server.url) == (expected_host, expected_port, expected_url)
+
+
+@pytest.fixture
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@pytest.mark.parametrize(
+    ("options", "host"),
+    [
+        pytest.param(["--port", "{}"], "localhost", id="explicit-port"),
+        pytest.param(["--listen", "127.0.0.1:{}"], "127.0.0.1", id="listen-loopback"),
+        pytest.param(["--listen=*:{}"], "localhost", id="listen-wildcard"),
+        pytest.param(["--listen", "127.0.0.1:0", "--listen", "127.0.0.1:{}"], "127.0.0.1", id="second-listener"),
+    ],
+)
+def test_create_server_address(tmp_path: Path, options: list[str], host: str, free_port: int) -> None:
+    with IndexServer(tmp_path, start_args=[option.format(free_port) for option in options]) as server:
+        assert (server.host, server.port, server.url) == (host, free_port, f"http://{host}:{free_port}")
+        assert server.create_index("base").url == f"http://{host}:{free_port}/root/base/+simple/"
+
+
+def test_create_server_port_override_before_enter(tmp_path: Path, free_port: int) -> None:
+    server = IndexServer(tmp_path)
+    server.port = free_port
+    with server:
+        assert server.create_index("base").url == f"http://localhost:{free_port}/root/base/+simple/"
+
+
+@pytest.mark.parametrize(
+    ("start_args", "loopback"),
+    [
+        pytest.param([], "127.0.0.1", id="default"),
+        pytest.param(["--host=*"], "127.0.0.1", id="wildcard"),
+        pytest.param(["--host=::"], "::1", id="ipv6-wildcard"),
+        pytest.param(["--host=2001:db8::1"], "::1", id="ipv6-address"),
+    ],
+)
+def test_server_probes_loopback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start_args: list[str], loopback: str
+) -> None:
     bound_addresses: list[socket._Address] = []
 
     class ProbeSocket(socket.socket):
@@ -117,9 +302,9 @@ def test_server_probes_all_ipv4_interfaces(tmp_path: Path, monkeypatch: pytest.M
 
     monkeypatch.setattr(socket, "socket", ProbeSocket)
 
-    IndexServer(tmp_path)
+    IndexServer(tmp_path, start_args=start_args)
 
-    assert bound_addresses == [("", 0)]
+    assert bound_addresses == [(loopback, 0)]
 
 
 def test_create_server_rejects_duplicate_index(tmp_path: Path) -> None:
