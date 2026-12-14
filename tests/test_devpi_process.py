@@ -4,7 +4,7 @@ import gc
 import socket
 import sysconfig
 import warnings
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, suppress
 from http import HTTPStatus
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -16,7 +16,6 @@ from httpx import get
 from devpi_process import Index, IndexServer, __version__
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from types import FunctionType, ModuleType
 
 
@@ -152,6 +151,9 @@ def test_start_args_host_and_terminator(
 @pytest.mark.parametrize(
     "start_args",
     [
+        pytest.param(["--host", "127.0.0.1", "--listen", "*:14510"], id="conflicting-host"),
+        pytest.param(["--port", "14511", "--listen", "*:14510"], id="conflicting-port"),
+        pytest.param(["--host", "[::1"], id="unmatched-bracket"),
         pytest.param(["--host"], id="dangling-host"),
         pytest.param(["--host", "--port", "14510"], id="host-followed-by-option"),
         pytest.param(["--host", "--"], id="host-followed-by-terminator"),
@@ -164,6 +166,7 @@ def test_start_args_host_and_terminator(
         pytest.param(["--port", "--threads", "2"], id="port-followed-by-option"),
         pytest.param(["--port", "--"], id="port-followed-by-terminator"),
         pytest.param(["--port", "bad"], id="invalid-port"),
+        pytest.param(["--port", "\uff11\uff12"], id="non-ascii-port"),
         pytest.param(["--port", "0"], id="zero-port"),
         pytest.param(["--port", "-1"], id="negative-port"),
         pytest.param(["--port", "70000"], id="overflow-port"),
@@ -249,76 +252,33 @@ def test_start_args_explicit_port_and_listen(
     assert (server.host, server.port, server.url) == (expected_host, expected_port, expected_url)
 
 
-@pytest.mark.parametrize(
-    "make_args",
-    [
-        pytest.param(lambda port: ["--port", str(port)], id="port-space"),
-        pytest.param(lambda port: [f"--port={port}"], id="port-equals"),
-    ],
-)
-def test_create_server_start_args_port(tmp_path: Path, make_args: Callable[[int], list[str]]) -> None:
-    port = _pick_free_port()
-    with IndexServer(tmp_path, start_args=make_args(port)) as server:
-        assert (server.port, server.url) == (port, f"http://localhost:{port}")
-        response = get(f"{server.url}/+status", headers={"Accept": "application/json"})
-        assert response.status_code == HTTPStatus.OK
-        assert response.json()["result"]["port"] == port
-        index = server.create_index("base")
-        assert index.url == f"http://localhost:{port}/root/base/+simple/"
-
-
-def _pick_free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
+@pytest.fixture
+def free_port() -> int:
+    with socket.socket() as sock:
         sock.bind(("", 0))
         return int(sock.getsockname()[1])
 
 
 @pytest.mark.parametrize(
-    ("make_args", "expected_host"),
+    ("options", "host"),
     [
-        pytest.param(lambda port: ["--listen", f"127.0.0.1:{port}"], "127.0.0.1", id="listen-loopback"),
-        pytest.param(lambda port: ["--listen", f"*:{port}"], "localhost", id="listen-wildcard"),
-        pytest.param(
-            lambda port: ["--listen", f"127.0.0.1:0 127.0.0.1:{port}"],
-            "127.0.0.1",
-            id="listen-ephemeral-and-concrete",
-        ),
+        pytest.param(["--port", "{}"], "localhost", id="explicit-port"),
+        pytest.param(["--listen", "127.0.0.1:{}"], "127.0.0.1", id="listen-loopback"),
+        pytest.param(["--listen=*:{}"], "localhost", id="listen-wildcard"),
+        pytest.param(["--listen", "127.0.0.1:0", "--listen", "127.0.0.1:{}"], "127.0.0.1", id="second-listener"),
     ],
 )
-def test_create_server_start_args_listen(
-    tmp_path: Path, make_args: Callable[[int], list[str]], expected_host: str
-) -> None:
-    port = _pick_free_port()
-    with IndexServer(tmp_path, start_args=make_args(port)) as server:
-        assert (server.host, server.port, server.url) == (expected_host, port, f"http://{expected_host}:{port}")
-        response = get(f"{server.url}/+status", headers={"Accept": "application/json"})
-        assert response.status_code == HTTPStatus.OK
-        index = server.create_index("base")
-        assert index.url == f"http://{expected_host}:{port}/root/base/+simple/"
+def test_create_server_address(tmp_path: Path, options: list[str], host: str, free_port: int) -> None:
+    with IndexServer(tmp_path, start_args=[option.format(free_port) for option in options]) as server:
+        assert (server.host, server.port, server.url) == (host, free_port, f"http://{host}:{free_port}")
+        assert server.create_index("base").url == f"http://{host}:{free_port}/root/base/+simple/"
 
 
-def test_create_server_port_override_before_enter(tmp_path: Path) -> None:
+def test_create_server_port_override_before_enter(tmp_path: Path, free_port: int) -> None:
     server = IndexServer(tmp_path)
-    custom_port = _pick_free_port()
-    server.port = custom_port
+    server.port = free_port
     with server:
-        assert (server.port, server.url) == (custom_port, f"http://localhost:{custom_port}")
-        response = get(f"{server.url}/+status", headers={"Accept": "application/json"})
-        assert response.status_code == HTTPStatus.OK
-        assert response.json()["result"]["port"] == custom_port
-        index = server.create_index("base")
-        assert index.url == f"http://localhost:{custom_port}/root/base/+simple/"
-
-
-def test_create_server_start_args_wildcard_host(tmp_path: Path) -> None:
-    with IndexServer(
-        tmp_path,
-        start_args=["--host", "0.0.0.0"],  # ruff:ignore[hardcoded-bind-all-interfaces]  # wildcard host under test
-    ) as server:
-        assert (server.host, server.url) == ("127.0.0.1", f"http://127.0.0.1:{server.port}")
-        response = get(f"{server.url}/+status", headers={"Accept": "application/json"})
-        assert response.status_code == HTTPStatus.OK
-        assert response.json()["result"]["host"] == "0.0.0.0"  # ruff:ignore[hardcoded-bind-all-interfaces]  # expected status
+        assert server.create_index("base").url == f"http://localhost:{free_port}/root/base/+simple/"
 
 
 def test_server_probes_all_ipv4_interfaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

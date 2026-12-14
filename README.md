@@ -39,3 +39,7 @@ with IndexServer(Path("server-dir")) as server:
 
     assert dev.url  # point the tool consuming the index server to this
 ```
+
+By default, `IndexServer` picks a free port on localhost. Pass `start_args=["--host", "127.0.0.1", "--port", "14510"]`
+or `start_args=["--listen", "127.0.0.1:14510"]` to use a fixed address. For multiple listeners, the client uses the
+first one with a nonzero port. Wildcard addresses use loopback for client connections.

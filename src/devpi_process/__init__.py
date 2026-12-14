@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 __lazy_modules__ = [
-    "contextlib",
     "ipaddress",
     "logging",
     "pathlib",
@@ -22,12 +21,11 @@ import socket
 import string
 import sys
 import sysconfig
-from contextlib import closing
 from logging import getLogger
 from pathlib import Path
 from subprocess import PIPE, Popen, run  # ruff:ignore[suspicious-subprocess-import]  # runs the devpi executables
 from threading import Thread
-from typing import IO, TYPE_CHECKING, NamedTuple, cast
+from typing import IO, TYPE_CHECKING, cast
 
 from ._version import __version__
 
@@ -100,20 +98,21 @@ class IndexServer:  # ruff:ignore[non-empty-init-module]  # Preserve the origina
 
         :param path: the path where to host files
         :param with_root_pypi: access to upstream PyPI
-        :param start_args: additional arguments to start the server
+        :param start_args: additional server arguments, including ``--host`` and ``--port`` or ``--listen``
+        :raises ValueError: if the address is invalid or has no fixed port
         """
         self.path = path
         self._with_root_pypi = with_root_pypi
 
-        self._start_args: Sequence[str] = () if start_args is None else tuple(start_args)
-        endpoint = _parse_start_args(self._start_args)
-        self.host = "localhost" if endpoint.host is None else endpoint.host
-        if endpoint.port is None:
-            with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as socket_handler:
-                socket_handler.bind(("", 0))  # devpi can bind to any IPv4 interface via start_args
-                self.port = cast("int", socket_handler.getsockname()[1])
+        arguments = tuple(start_args or ())
+        self.host, port = self._parse_start_args(arguments)
+        self._server_options = arguments, port is None
+        if port is None:
+            with socket.socket(socket.AF_INET6 if ":" in self.host else socket.AF_INET) as sock:
+                sock.bind(("", 0))
+                self.port = int(sock.getsockname()[1])
         else:
-            self.port = endpoint.port
+            self.port = port
         self._passwd = "".join(secrets.choice(string.ascii_letters) for _ in range(8))
 
         scripts_dir = sysconfig.get_path("scripts")
@@ -127,6 +126,79 @@ class IndexServer:  # ruff:ignore[non-empty-init-module]  # Preserve the origina
         self._indexes: dict[str, Index] = {}
         self._process: Popen[str] | None = None
         self._stdout_drain: Thread | None = None
+
+    def _parse_start_args(self, arguments: Sequence[str]) -> tuple[str, int | None]:
+        host = "localhost"
+        port = None
+        listeners: list[str] = []
+        args = iter(arguments)
+        for arg in args:
+            if arg == "--":
+                break
+            option, separator, value = arg.partition("=")
+            if option not in {"--host", "--port", "--listen"}:
+                continue
+            if not separator:
+                value = next(args, "")
+            if not value.strip() or value.startswith("-"):
+                msg = f"invalid {option} value in start_args: {value!r}"
+                raise ValueError(msg)
+            if option == "--host":
+                host = value
+            elif option == "--port":
+                port = self._parse_port(value, allow_zero=False)
+            else:
+                listeners.extend(value.split())
+        if not listeners:
+            return self._client_host(host), port
+        if host != "localhost" or port not in {None, 3141}:
+            msg = "start_args cannot combine --listen with a custom --host or --port"
+            raise ValueError(msg)
+        return self._parse_listeners(listeners)
+
+    @staticmethod
+    def _parse_port(value: str, *, allow_zero: bool) -> int:
+        max_port = 65535
+        if value.isascii() and value.isdecimal() and (0 if allow_zero else 1) <= (port := int(value)) <= max_port:
+            return port
+        msg = f"invalid port in start_args: {value!r}"
+        raise ValueError(msg)
+
+    @staticmethod
+    def _client_host(value: str) -> str:
+        host = value[1:-1] if value.startswith("[") and value.endswith("]") else value
+        if host == "*":
+            return "localhost"
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            if host and not any(char in "[]:/?#@%" or char.isspace() for char in host):
+                return host
+        else:
+            if isinstance(address, ipaddress.IPv4Address):
+                return "127.0.0.1" if address.is_unspecified else host
+            if address.is_unspecified or address.is_loopback:
+                return "::1"
+            if address.scope_id is None:
+                return host
+        msg = f"invalid host in start_args: {value!r}"
+        raise ValueError(msg)
+
+    @classmethod
+    def _parse_listeners(cls, listeners: list[str]) -> tuple[str, int]:
+        endpoint = None
+        for listener in listeners:
+            host, separator, port = listener.rpartition(":")
+            if not separator or "]" in port:
+                host, port = listener, "8080"  # Waitress defaults to 8080 when --listen omits the port.
+            client_host = cls._client_host(host)
+            number = cls._parse_port(port, allow_zero=True)
+            if endpoint is None and number:
+                endpoint = client_host, number
+        if endpoint is None:
+            msg = "start_args --listen must include at least one non-zero port"
+            raise ValueError(msg)
+        return endpoint
 
     def __enter__(self) -> Self:
         """Start the index server."""
@@ -148,8 +220,9 @@ class IndexServer:  # ruff:ignore[non-empty-init-module]  # Preserve the origina
             cmd.append("--no-root-pypi")
         _check_call(cmd)
         # 2. start the server
-        port_args = () if _parse_start_args(self._start_args).has_port_or_listen else ("--port", str(self.port))
-        cmd = [self._exe("devpi-server"), "--serverdir", server_at, *port_args, *self._start_args]
+        arguments, choose_port = self._server_options
+        port_args = ("--port", str(self.port)) if choose_port else ()
+        cmd = [self._exe("devpi-server"), "--serverdir", server_at, *port_args, *arguments]
         self._process = Popen(cmd, stdout=PIPE, universal_newlines=True)  # ruff:ignore[subprocess-without-shell-equals-true]  # no shell, argument list only
         stdout = self._drain_stdout()
         for line in stdout:
@@ -238,115 +311,6 @@ class IndexServer:  # ruff:ignore[non-empty-init-module]  # Preserve the origina
         index = Index(f"{self.url}/{self.user}", name, self.user, base)
         self._indexes[name] = index
         return index
-
-
-def _parse_start_args(  # ruff:ignore[non-empty-init-module]  # Keep helper local to IndexServer.
-    start_args: Sequence[str],
-) -> _ServerEndpoint:
-    host_raw: str | None = None
-    port_raw: str | None = None
-    listens: list[str] = []
-    args_iter = iter(start_args)
-    for arg in args_iter:
-        if arg == "--":
-            break
-        opt, sep, value = arg.partition("=")
-        if opt not in {"--host", "--port", "--listen"}:
-            continue
-        opt_value = _read_option_value(opt, sep, value, args_iter)
-        if opt == "--host":
-            host_raw = opt_value
-        elif opt == "--port":
-            port_raw = opt_value
-        else:
-            if not (parts := opt_value.split()):
-                msg = f"invalid --listen value in start_args: {opt_value!r}"
-                raise ValueError(msg)
-            listens.extend(parts)
-    host = _require_host(host_raw) if host_raw is not None else None
-    port = _require_port(port_raw) if port_raw is not None else None
-    if listens:
-        return _ServerEndpoint(*_parse_listen(listens), has_port_or_listen=True)
-    return _ServerEndpoint(host, port, has_port_or_listen=port is not None)
-
-
-def _read_option_value(  # ruff:ignore[non-empty-init-module]  # Keep helper local.
-    opt: str, sep: str, value: str, args_iter: Iterator[str]
-) -> str:
-    if sep:
-        return value
-    next_value = next(args_iter, None)
-    if next_value is None or next_value.startswith("-"):
-        msg = f"invalid {opt} value in start_args: {next_value!r}"
-        raise ValueError(msg)
-    return next_value
-
-
-def _require_host(value: str) -> str:  # ruff:ignore[non-empty-init-module]  # Keep helper local.
-    if (host := _normalize_host(value)) is None:
-        msg = f"invalid --host value in start_args: {value!r}"
-        raise ValueError(msg)
-    return host
-
-
-def _normalize_host(host: str) -> str | None:  # ruff:ignore[non-empty-init-module]  # Keep helper local.
-    stripped = host.removeprefix("[").removesuffix("]")
-    if not stripped:
-        return None
-    if stripped == "*":
-        return "localhost"
-    try:
-        addr = ipaddress.ip_address(stripped)
-    except ValueError:
-        return stripped
-    if isinstance(addr, ipaddress.IPv6Address):
-        if addr.is_unspecified or addr.is_loopback:
-            return "::1"
-        return None if addr.scope_id is not None else stripped
-    return "127.0.0.1" if addr.is_unspecified else stripped
-
-
-def _require_port(  # ruff:ignore[non-empty-init-module]  # Keep helper local.
-    value: str, *, ascii_digits_only: bool = False, allow_zero: bool = False
-) -> int:
-    min_port = 0 if allow_zero else 1
-    max_port = 65535
-    if not ascii_digits_only or (value.isascii() and value.isdigit()):
-        try:
-            port = int(value)
-        except ValueError:
-            port = -1
-        if min_port <= port <= max_port:
-            return port
-    msg = f"invalid --port value in start_args: {value!r}"
-    raise ValueError(msg)
-
-
-class _ServerEndpoint(NamedTuple):  # ruff:ignore[non-empty-init-module]  # Keep helper local to IndexServer.
-    host: str | None
-    port: int | None
-    has_port_or_listen: bool
-
-
-def _parse_listen(  # ruff:ignore[non-empty-init-module]  # Keep helper local.
-    entries: Sequence[str],
-) -> tuple[str, int]:
-    reachable: tuple[str, int] | None = None
-    waitress_default_port = 8080
-    for entry in entries:
-        raw_host, sep, raw_port = entry.rpartition(":")
-        if not sep or "]" in raw_port:
-            host = _require_host(entry)
-            port = waitress_default_port
-        else:
-            host = _require_host(raw_host)
-            port = _require_port(raw_port, ascii_digits_only=True, allow_zero=True)
-        if reachable is None and port != 0:
-            reachable = (host, port)
-    if reachable is None:
-        msg = "start_args --listen must include at least one non-zero port"
-        raise ValueError(msg)
-    return reachable
 
 
 __all__ = [
