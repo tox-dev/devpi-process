@@ -255,7 +255,7 @@ def test_start_args_explicit_port_and_listen(
 @pytest.fixture
 def free_port() -> int:
     with socket.socket() as sock:
-        sock.bind(("", 0))
+        sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
 
 
@@ -281,7 +281,18 @@ def test_create_server_port_override_before_enter(tmp_path: Path, free_port: int
         assert server.create_index("base").url == f"http://localhost:{free_port}/root/base/+simple/"
 
 
-def test_server_probes_all_ipv4_interfaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("start_args", "loopback"),
+    [
+        pytest.param([], "127.0.0.1", id="default"),
+        pytest.param(["--host=*"], "127.0.0.1", id="wildcard"),
+        pytest.param(["--host=::"], "::1", id="ipv6-wildcard"),
+        pytest.param(["--host=2001:db8::1"], "::1", id="ipv6-address"),
+    ],
+)
+def test_server_probes_loopback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start_args: list[str], loopback: str
+) -> None:
     bound_addresses: list[socket._Address] = []
 
     class ProbeSocket(socket.socket):
@@ -291,9 +302,9 @@ def test_server_probes_all_ipv4_interfaces(tmp_path: Path, monkeypatch: pytest.M
 
     monkeypatch.setattr(socket, "socket", ProbeSocket)
 
-    IndexServer(tmp_path)
+    IndexServer(tmp_path, start_args=start_args)
 
-    assert bound_addresses == [("", 0)]
+    assert bound_addresses == [(loopback, 0)]
 
 
 def test_create_server_rejects_duplicate_index(tmp_path: Path) -> None:

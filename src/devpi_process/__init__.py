@@ -108,8 +108,9 @@ class IndexServer:  # ruff:ignore[non-empty-init-module]  # Preserve the origina
         self.host, port = self._parse_start_args(arguments)
         self._server_options = arguments, port is None
         if port is None:
-            with socket.socket(socket.AF_INET6 if ":" in self.host else socket.AF_INET) as sock:
-                sock.bind(("", 0))
+            ipv6 = ":" in self.host
+            with socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET) as sock:
+                sock.bind(("::1" if ipv6 else "127.0.0.1", 0))
                 self.port = int(sock.getsockname()[1])
         else:
             self.port = port
