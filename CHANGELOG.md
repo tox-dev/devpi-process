@@ -2,6 +2,18 @@
 
 <!-- towncrier release notes start -->
 
+<a name="release-1-4-0"></a>
+
+## 1.4.0 (2026-12-14)
+
+<a name="release-1-4-0-added"></a>
+
+### Added
+
+- Use the address from `--host`, `--port` or `--listen` in `IndexServer(..., start_args=...)` for client connections and
+  index URLs ([#344](https://github.com/tox-dev/devpi-process/pull/344)) by
+  [@cosmoh8sgrass](https://github.com/cosmoh8sgrass) and [@gaborbernat](https://github.com/gaborbernat).
+
 <a name="release-1-3-5"></a>
 
 ## 1.3.5 (2026-12-06)
