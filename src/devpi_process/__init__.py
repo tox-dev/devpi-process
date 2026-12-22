@@ -90,7 +90,7 @@ class IndexServer:  # ruff:ignore[non-empty-init-module]  # Preserve the origina
         self,
         path: Path,
         # Preserve the public positional argument.
-        with_root_pypi: bool = False,  # ruff:ignore[boolean-type-hint-positional-argument, boolean-default-value-positional-argument]
+        with_root_pypi: bool = False,  # ruff:ignore[boolean-annotated-positional-parameter, boolean-positional-parameter-default]
         start_args: Sequence[str] | None = None,
     ) -> None:
         """
