@@ -52,8 +52,8 @@ _CONTENT: Final[MappingProxyType[str, str]] = MappingProxyType({
 
 def build_wheel(
     wheel_directory: str,
-    metadata_directory: str | None = None,  # ruff:ignore[unused-function-argument]  # PEP 517 signature
-    config_settings: None = None,  # ruff:ignore[unused-function-argument]  # PEP 517 signature
+    metadata_directory: str | None = None,  # ruff:ignore[unused-function-parameter]  # PEP 517 signature
+    config_settings: None = None,  # ruff:ignore[unused-function-parameter]  # PEP 517 signature
 ) -> str:
     base_name = f"{_NAME}-{_VERSION}-py{sys.version_info[0]}-none-any.whl"
     with ZipFile(str(Path(wheel_directory) / base_name), "w") as zip_file_handler:
@@ -63,13 +63,13 @@ def build_wheel(
 
 
 # PEP 517 requires the unused argument.
-def get_requires_for_build_wheel(config_settings: None = None) -> list[str]:  # ruff:ignore[unused-function-argument]
+def get_requires_for_build_wheel(config_settings: None = None) -> list[str]:  # ruff:ignore[unused-function-parameter]
     return []
 
 
 def build_sdist(
     sdist_directory: str,
-    config_settings: None = None,  # ruff:ignore[unused-function-argument]  # PEP 517 signature
+    config_settings: None = None,  # ruff:ignore[unused-function-parameter]  # PEP 517 signature
 ) -> str:
     result = f"{_NAME}-{_VERSION}.tar.gz"
     with tarfile.open(str(Path(sdist_directory) / result), "w:gz") as tar:
@@ -86,5 +86,5 @@ def build_sdist(
 
 
 # PEP 517 requires the unused argument.
-def get_requires_for_build_sdist(config_settings: None = None) -> list[str]:  # ruff:ignore[unused-function-argument]
+def get_requires_for_build_sdist(config_settings: None = None) -> list[str]:  # ruff:ignore[unused-function-parameter]
     return []
